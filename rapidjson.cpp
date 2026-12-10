@@ -422,6 +422,22 @@ public:
         *cursor++ = c;
     }
 
+    /* Append a run of bytes to the stream, one at a time so that the flushes
+       happen exactly as rapidjson's Writer expects and never split a UTF-8
+       sequence written to a text stream. */
+
+    void AppendUtf8(const char* s, size_t n) {
+        Append(s, n);
+    }
+
+    void Append(const char* s, size_t n) {
+        for (size_t i = 0; i < n; i++)
+            Put(s[i]);
+    }
+
+    void ReserveChars(Py_ssize_t, Py_UCS4) {
+    }
+
     Ch* PutBegin() {
         assert(false);
         return 0;
@@ -433,6 +449,7 @@ public:
     }
 
 private:
+
     PyObject* stream;
     Ch* buffer;
     Ch* bufferEnd;
@@ -445,6 +462,672 @@ private:
 inline void PutUnsafe(PyWriteStreamWrapper& stream, char c) {
     stream.Put(c);
 }
+
+inline size_t decode_utf8(const unsigned char* p, size_t avail, Py_UCS4* out);
+
+
+/* The output stream used by dumps() when the result must be a Python string.
+
+   Characters are appended directly to a PyUnicode object, growing it on demand,
+   instead of accumulating them into a rapidjson buffer that is later copied into
+   the final string: this way only one copy of the result exists at any time.
+
+   The buffer starts as an ASCII string, so that a result which only contains
+   ASCII characters (the usual case, and any output with ensure_ascii enabled)
+   is allocated at the right size from the beginning. Whenever a character that
+   cannot be stored in the current representation is appended, the buffer is
+   reallocated, as CPython's own _PyUnicodeWriter does, and the copy of the
+   characters accumulated so far is short-lived. */
+
+class PyUnicodeBuffer {
+public:
+    typedef char Ch;
+
+    PyUnicodeBuffer() : buffer_(NULL), data_(NULL), kind_(0),
+                        pos_(0), size_(0), maxchar_(0x7f)
+        {}
+
+    ~PyUnicodeBuffer() {
+        Py_CLEAR(buffer_);
+    }
+
+    void Put(char c) {
+        PutChar((Py_UCS4) (unsigned char) c);
+    }
+
+    /* Append a run of ASCII characters. */
+
+    void AppendAscii(const char* s, size_t n) {
+        if (n == 0)
+            return;
+        if (!Prepare((Py_ssize_t) n, 0x7f))
+            return;
+        if (kind_ == PyUnicode_1BYTE_KIND) {
+            memcpy((unsigned char*) data_ + pos_, s, n);
+        } else {
+            int kind = kind_;
+            void* data = data_;
+            Py_ssize_t pos = pos_;
+            Py_ssize_t i = 0;
+            if (kind == PyUnicode_2BYTE_KIND) {
+                Py_UCS2* dst = (Py_UCS2*) data + pos;
+                for (; i < (Py_ssize_t) n; i++)
+                    dst[i] = (unsigned char) s[i];
+            } else {
+                Py_UCS4* dst = (Py_UCS4*) data + pos;
+                for (; i < (Py_ssize_t) n; i++)
+                    dst[i] = (unsigned char) s[i];
+            }
+        }
+        pos_ += (Py_ssize_t) n;
+    }
+
+    /* Append a run of well formed UTF-8 bytes. The stream holds characters, not
+       bytes, so the non-ASCII sequences are decoded first. */
+
+    void AppendUtf8(const char* s, size_t n) {
+        const unsigned char* p = (const unsigned char*) s;
+        const unsigned char* end = p + n;
+
+        while (p < end) {
+            const unsigned char* start = p;
+            while (p < end && *p < 0x80)
+                p++;
+            if (p > start)
+                AppendAscii((const char*) start, (size_t) (p - start));
+            if (p == end)
+                break;
+
+            /* Decode the following non-ASCII text, a batch at a time, then reserve
+               room for the whole batch and copy it in. */
+
+            Py_UCS4 chars[CHUNK];
+            Py_ssize_t count = 0;
+            Py_UCS4 maxchar = 0;
+            while (p < end && *p >= 0x80 && count < CHUNK) {
+                Py_UCS4 ch;
+                const size_t consumed = decode_utf8(p, (size_t) (end - p), &ch);
+                if (consumed == 0)
+                    break;
+                chars[count++] = ch;
+                if (ch > maxchar)
+                    maxchar = ch;
+                p += consumed;
+            }
+            if (count == 0) {
+                PyErr_SetString(PyExc_UnicodeEncodeError,
+                                "unexpected UTF-8 sequence in string");
+                return;
+            }
+
+            if (!Prepare(count, maxchar))
+                return;
+            switch (kind_) {
+            case PyUnicode_1BYTE_KIND: {
+                Py_UCS1* dst = PyUnicode_1BYTE_DATA(buffer_) + pos_;
+                for (Py_ssize_t i = 0; i < count; i++)
+                    dst[i] = (Py_UCS1) chars[i];
+                break;
+            }
+            case PyUnicode_2BYTE_KIND: {
+                Py_UCS2* dst = PyUnicode_2BYTE_DATA(buffer_) + pos_;
+                for (Py_ssize_t i = 0; i < count; i++)
+                    dst[i] = (Py_UCS2) chars[i];
+                break;
+            }
+            default: {
+                Py_UCS4* dst = PyUnicode_4BYTE_DATA(buffer_) + pos_;
+                for (Py_ssize_t i = 0; i < count; i++)
+                    dst[i] = chars[i];
+                break;
+            }
+            }
+            pos_ += count;
+        }
+    }
+
+    void PutChar(Py_UCS4 ch) {
+        if (!Prepare(1, ch))
+            return;
+        PyUnicode_WRITE(kind_, data_, pos_, ch);
+        pos_++;
+    }
+
+    /* Append the given bytes: the stream holds characters, so those bytes must
+       be either ASCII characters or well formed UTF-8 sequences. The escape
+       sequences emitted by write_string() and write_raw_json() are all ASCII. */
+
+    void Append(const char* s, size_t n) {
+        const unsigned char* p = (const unsigned char*) s;
+        for (size_t i = 0; i < n; i++) {
+            if (p[i] >= 0x80) {
+                AppendUtf8(s, n);
+                return;
+            }
+        }
+        AppendAscii(s, n);
+    }
+
+    void Flush() {
+    }
+
+    /* Reserve room for the given number of characters, all with a maximum value
+       of maxchar, to avoid repeated reallocations when appending a whole string. */
+
+    bool ReserveChars(Py_ssize_t n, Py_UCS4 maxchar) {
+        return Prepare(n, maxchar);
+    }
+
+    /* Return the encoded string, transferring the ownership of the buffer. */
+
+    PyObject* Finish() {
+        if (PyErr_Occurred()) {
+            Py_CLEAR(buffer_);
+            return NULL;
+        }
+        if (buffer_ == NULL)
+            return PyUnicode_New(0, 0);
+
+        if (pos_ == 0) {
+            Py_CLEAR(buffer_);
+            return PyUnicode_New(0, 0);
+        }
+
+        if (pos_ != size_) {
+            PyObject* resized = buffer_;
+            if (PyUnicode_Resize(&resized, pos_) < 0) {
+                Py_CLEAR(buffer_);
+                pos_ = size_ = 0;
+                return NULL;
+            }
+            buffer_ = resized;
+            size_ = pos_;
+        }
+
+        PyObject* result = buffer_;
+        buffer_ = NULL;
+        data_ = NULL;
+        pos_ = size_ = 0;
+        return result;
+    }
+
+private:
+    /* Make room for n more characters whose maximum value is maxchar. */
+
+    bool Prepare(Py_ssize_t n, Py_UCS4 maxchar) {
+        if (buffer_ != NULL && maxchar <= maxchar_ && n <= size_ - pos_)
+            return true;
+
+        const Py_ssize_t needed = pos_ + n;
+        Py_UCS4 newmax = maxchar > maxchar_ ? maxchar : maxchar_;
+        /* Pick the narrowest representation that can hold the new characters:
+           as long as they are all ASCII, the buffer can remain ASCII. */
+        if (newmax > 0x7f) {
+            if (newmax < 0x100)
+                newmax = 0xff;
+            else if (newmax < 0x10000)
+                newmax = 0xffff;
+            else
+                newmax = 0x10ffff;
+        }
+
+        if (buffer_ != NULL && newmax == maxchar_) {
+            /* Same representation: resize the buffer in place, with a moderate
+               slack to limit the number of reallocations. */
+            Py_ssize_t slack = size_ / 8;
+            Py_ssize_t newSize = size_ + (slack > 64 ? slack : 64);
+            if (newSize < needed)
+                newSize = needed;
+
+            PyObject* resized = buffer_;
+            if (PyUnicode_Resize(&resized, newSize) < 0) {
+                Py_CLEAR(buffer_);
+                data_ = NULL;
+                pos_ = size_ = 0;
+                return false;
+            }
+            buffer_ = resized;
+            data_ = PyUnicode_DATA(buffer_);
+            size_ = PyUnicode_GET_LENGTH(buffer_);
+            return true;
+        }
+
+        /* The new characters do not fit into the current representation: allocate
+           a new buffer, copy what has been accumulated so far and drop the old
+           one. */
+
+        Py_ssize_t newSize = needed;
+        if (newSize < INITIAL_SIZE)
+            newSize = INITIAL_SIZE;
+
+        PyObject* newBuffer = PyUnicode_New(newSize, newmax);
+        if (newBuffer == NULL) {
+            Py_CLEAR(buffer_);
+            data_ = NULL;
+            pos_ = size_ = 0;
+            return false;
+        }
+
+        const void* oldData = data_;
+        const int oldKind = kind_;
+        void* newData = PyUnicode_DATA(newBuffer);
+        const int newKind = PyUnicode_KIND(newBuffer);
+        for (Py_ssize_t i = 0; i < pos_; i++)
+            PyUnicode_WRITE(newKind, newData, i,
+                            PyUnicode_READ(oldKind, oldData, i));
+
+        Py_CLEAR(buffer_);
+        buffer_ = newBuffer;
+        data_ = newData;
+        kind_ = newKind;
+        maxchar_ = newmax;
+        size_ = PyUnicode_GET_LENGTH(buffer_);
+        return true;
+    }
+
+    enum {
+        /* Minimum size of the buffer allocated on first use. */
+        INITIAL_SIZE = 16,
+        /* Number of characters decoded at a time when appending UTF-8 text. */
+        CHUNK = 192
+    };
+
+    PyObject* buffer_;
+    void* data_;
+    int kind_;
+    Py_ssize_t pos_;
+    Py_ssize_t size_;
+    Py_UCS4 maxchar_;
+};
+
+
+/* Decode one UTF-8 sequence, as produced by PyUnicode_AsUTF8AndSize(), whose
+   validity is therefore assumed. Return the number of bytes consumed, zero if
+   the sequence is truncated or otherwise invalid. */
+
+inline size_t
+decode_utf8(const unsigned char* p, size_t avail, Py_UCS4* out) {
+    const unsigned b1 = p[0];
+
+    if (b1 < 0x80) {
+        *out = b1;
+        return 1;
+    }
+
+    if (b1 < 0xc2 || b1 > 0xf4)
+        return 0;
+
+    if (b1 < 0xe0) {
+        if (avail < 2 || (p[1] & 0xc0) != 0x80)
+            return 0;
+        *out = ((b1 & 0x1fu) << 6) | (p[1] & 0x3fu);
+        return 2;
+    }
+
+    if (b1 < 0xf0) {
+        if (avail < 3 || (p[1] & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80)
+            return 0;
+        *out = (((b1 & 0x0fu) << 12) | ((p[1] & 0x3fu) << 6) | (p[2] & 0x3fu));
+        return 3;
+    }
+
+    if (avail < 4 || (p[1] & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80
+        || (p[3] & 0xc0) != 0x80)
+        return 0;
+    Py_UCS4 ch = (((b1 & 0x07u) << 18) | ((p[1] & 0x3fu) << 12)
+                  | ((p[2] & 0x3fu) << 6) | (p[3] & 0x3fu));
+    if (ch < 0x10000 || ch > 0x10ffff)
+        return 0;
+    *out = ch;
+    return 4;
+}
+
+
+///////////////////////////////
+// Fast string serialization //
+///////////////////////////////
+
+
+/* The escape sequence for the given character, if it must be escaped: at most 6
+   bytes are written to dst, zero is returned otherwise. */
+
+inline size_t
+write_escape(char* dst, unsigned char c) {
+    static const char hex[] = "0123456789ABCDEF";
+
+    switch (c) {
+    case '"':  dst[0] = '\\'; dst[1] = '"';  return 2;
+    case '\\': dst[0] = '\\'; dst[1] = '\\'; return 2;
+    case '\b': dst[0] = '\\'; dst[1] = 'b';  return 2;
+    case '\f': dst[0] = '\\'; dst[1] = 'f';  return 2;
+    case '\n': dst[0] = '\\'; dst[1] = 'n';  return 2;
+    case '\r': dst[0] = '\\'; dst[1] = 'r';  return 2;
+    case '\t': dst[0] = '\\'; dst[1] = 't';  return 2;
+    default:
+        if (c < 0x20) {
+            dst[0] = '\\';
+            dst[1] = 'u';
+            dst[2] = '0';
+            dst[3] = '0';
+            dst[4] = hex[c >> 4];
+            dst[5] = hex[c & 0x0f];
+            return 6;
+        }
+        return 0;
+    }
+}
+
+
+/* Translate one UTF-8 sequence starting at src, whose validity is assumed, into
+   its \uXXXX escape(s). The caller guarantees that there are at least four
+   bytes available. Return the number of bytes consumed, zero if the sequence is
+   invalid. The hex digits are case insensitive, using the same spelling as
+   rapidjson for regular strings and as the previous implementation for raw
+   values. */
+
+template<bool uppercase>
+inline size_t
+write_utf8_escape(char* dst, const unsigned char* src) {
+    static const char hexUpper[] = "0123456789ABCDEF";
+    static const char hexLower[] = "0123456789abcdef";
+    const char* hex = uppercase ? hexUpper : hexLower;
+
+    const unsigned b1 = src[0];
+
+    if (b1 < 0xc2 || b1 > 0xf4)
+        return 0;
+
+    if (b1 < 0xe0) {
+        if ((src[1] & 0xc0) != 0x80)
+            return 0;
+        const unsigned ch = ((b1 & 0x1fu) << 6) | (src[1] & 0x3fu);
+        dst[0] = '\\';
+        dst[1] = 'u';
+        dst[2] = hex[(ch >> 12) & 0x0f];
+        dst[3] = hex[(ch >> 8) & 0x0f];
+        dst[4] = hex[(ch >> 4) & 0x0f];
+        dst[5] = hex[ch & 0x0f];
+        return 2;
+    }
+
+    if (b1 < 0xf0) {
+        if ((src[1] & 0xc0) != 0x80 || (src[2] & 0xc0) != 0x80)
+            return 0;
+        const unsigned ch = (((b1 & 0x0fu) << 12)
+                             | ((src[1] & 0x3fu) << 6) | (src[2] & 0x3fu));
+        dst[0] = '\\';
+        dst[1] = 'u';
+        dst[2] = hex[(ch >> 12) & 0x0f];
+        dst[3] = hex[(ch >> 8) & 0x0f];
+        dst[4] = hex[(ch >> 4) & 0x0f];
+        dst[5] = hex[ch & 0x0f];
+        return 3;
+    }
+
+    if ((src[1] & 0xc0) != 0x80 || (src[2] & 0xc0) != 0x80
+        || (src[3] & 0xc0) != 0x80)
+        return 0;
+    unsigned ch = (((b1 & 0x07u) << 18) | ((src[1] & 0x3fu) << 12)
+                   | ((src[2] & 0x3fu) << 6) | (src[3] & 0x3fu));
+    if (ch < 0x10000 || ch > 0x10ffff)
+        return 0;
+    ch -= 0x10000;
+    const unsigned lead = 0xd800 + (ch >> 10);
+    const unsigned trail = 0xdc00 + (ch & 0x3ff);
+
+    dst[0] = '\\';
+    dst[1] = 'u';
+    dst[2] = hex[(lead >> 12) & 0x0f];
+    dst[3] = hex[(lead >> 8) & 0x0f];
+    dst[4] = hex[(lead >> 4) & 0x0f];
+    dst[5] = hex[lead & 0x0f];
+    dst[6] = '\\';
+    dst[7] = 'u';
+    dst[8] = hex[(trail >> 12) & 0x0f];
+    dst[9] = hex[(trail >> 8) & 0x0f];
+    dst[10] = hex[(trail >> 4) & 0x0f];
+    dst[11] = hex[trail & 0x0f];
+    return 4;
+}
+
+
+/* Serialize a UTF-8 string to the given stream, wrapping it in double quotes.
+
+   The bytes are copied as they are, except for the escapes required by JSON;
+   when the target encoding is ASCII every non-ASCII code point is converted to
+   one or two \uXXXX escapes. The input comes from PyUnicode_AsUTF8AndSize(),
+   hence it is well formed. */
+
+/* Size of the buffer used to stage plain runs and escapes before handing them
+   to the output stream, a multiple of 12 so that a surrogate pair escape fits. */
+
+static const size_t STAGED_SIZE = 252;
+
+
+template<bool asciiTarget, typename OutputStream>
+inline bool
+write_string(OutputStream& os, const char* str, size_t len) {
+    const unsigned char* p = (const unsigned char*) str;
+    const unsigned char* end = p + len;
+
+    /* Plain runs and escape sequences are staged together in a small buffer, so
+       that the output stream is fed with a handful of bulk writes instead of one
+       call per character. */
+
+    char staged[STAGED_SIZE];
+    size_t nstaged = 0;
+
+    #define FLUSH_STAGED()                                    \
+        do {                                                  \
+            if (nstaged > 0) {                                \
+                os.AppendUtf8(staged, nstaged);               \
+                nstaged = 0;                                  \
+            }                                                 \
+        } while (0)
+
+    #define STAGE(bytes, count)                     \
+        do {                                        \
+            if (nstaged + (count) > STAGED_SIZE)    \
+                FLUSH_STAGED();                     \
+            memcpy(staged + nstaged, (bytes), (count)); \
+            nstaged += (count);                     \
+        } while (0)
+
+    os.Put('"');
+
+    while (p < end) {
+        const unsigned char* start = p;
+        while (p < end) {
+            const unsigned char c = *p;
+            if (c < 0x20 || c == '"' || c == '\\' || (asciiTarget && c >= 0x80))
+                break;
+            p++;
+        }
+        if (p > start) {
+            size_t n = (size_t) (p - start);
+            if (nstaged == 0 || n > STAGED_SIZE / 2) {
+                /* Nothing staged yet, or the run would not fit: hand it over in
+                   bulk, which is what happens for a string without escapes. */
+                FLUSH_STAGED();
+                os.AppendUtf8(str + (start - (const unsigned char*) str), n);
+            } else {
+                STAGE(str + (start - (const unsigned char*) str), n);
+            }
+        }
+        if (p == end)
+            break;
+
+        const unsigned char c = *p;
+        if (c < 0x80) {
+            char escape[6];
+            STAGE(escape, write_escape(escape, c));
+            p++;
+        } else {
+            char escape[12];
+            const size_t consumed = write_utf8_escape<true>(escape, p);
+            if (consumed == 0) {
+                PyErr_SetString(PyExc_UnicodeEncodeError,
+                                "unexpected UTF-8 sequence in string");
+                return false;
+            }
+            STAGE(escape, consumed == 4 ? 12 : 6);
+            p += consumed;
+        }
+    }
+
+    FLUSH_STAGED();
+    os.Put('"');
+
+    #undef STAGE
+    #undef FLUSH_STAGED
+    return true;
+}
+
+/* Escape, if needed, the non-ASCII characters in a pre-serialized JSON value,
+   copying everything else verbatim. */
+
+template<typename OutputStream>
+inline bool
+write_raw_json(OutputStream& os, const char* json, size_t len) {
+    const unsigned char* p = (const unsigned char*) json;
+    const unsigned char* end = p + len;
+
+    while (p < end) {
+        const unsigned char* start = p;
+        while (p < end && *p < 0x80)
+            p++;
+        if (p > start)
+            os.Append((const char*) start, (size_t) (p - start));
+        if (p == end)
+            break;
+
+        char escape[12];
+        const size_t consumed = write_utf8_escape<false>(escape, p);
+        if (consumed == 0) {
+            PyErr_SetString(PyExc_UnicodeEncodeError,
+                            "unexpected UTF-8 sequence in raw JSON value");
+            return false;
+        }
+        os.Append(escape, consumed == 4 ? 12 : 6);
+        p += consumed;
+    }
+    return true;
+}
+
+
+/* Write a pre-serialized JSON value, as it is, except that with an ASCII target
+   encoding the non-ASCII characters it contains must be escaped, otherwise they
+   would be truncated. */
+
+template<bool asciiTarget, typename OutputStream>
+inline bool
+write_raw_value(OutputStream& os, const char* json, size_t len) {
+    if (asciiTarget)
+        return write_raw_json(os, json, len);
+    os.AppendUtf8(json, len);
+    return true;
+}
+
+
+/* Writers deriving from the rapidjson ones and replacing the serialization of
+   strings and raw values with the implementation above, which is cheaper and
+   can write straight into the output stream. */
+
+template<typename OutputStream, typename TargetEncoding = UTF8<>,
+         typename Allocator = CrtAllocator, unsigned writeFlags = kWriteDefaultFlags>
+class FastWriter : public Writer<OutputStream, UTF8<>, TargetEncoding,
+                                 Allocator, writeFlags> {
+    typedef Writer<OutputStream, UTF8<>, TargetEncoding, Allocator, writeFlags> Base;
+public:
+    typedef typename Base::Ch Ch;
+
+    explicit FastWriter(OutputStream& os, Allocator* allocator = 0,
+                        size_t levelDepth = Base::kDefaultLevelDepth)
+        : Base(os, allocator, levelDepth)
+        {}
+
+    bool String(const Ch* str, SizeType length, bool copy = false) {
+        (void) copy;
+        this->Prefix(kStringType);
+        return this->EndValue(write_string<TargetEncoding::supportUnicode == 0>(
+                                  *this->os_, str, length));
+    }
+
+    bool Key(const Ch* str, SizeType length, bool copy = false) {
+        return String(str, length, copy);
+    }
+
+    /* Tell the output stream how many characters are about to be appended and
+       their maximum value, so that it can reserve room for them upfront. */
+
+    void Hint(Py_ssize_t chars, Py_UCS4 maxchar) {
+        this->os_->ReserveChars(chars, maxchar);
+    }
+
+    bool RawValue(const Ch* json, size_t length, Type type) {
+        this->Prefix(type);
+        return this->EndValue(write_raw_value<TargetEncoding::supportUnicode == 0>(
+                                  *this->os_, json, length));
+    }
+
+#if RAPIDJSON_HAS_STDSTRING
+    bool String(const std::basic_string<Ch>& str) {
+        return String(str.c_str(), (SizeType) str.size());
+    }
+    bool Key(const std::basic_string<Ch>& str) {
+        return Key(str.c_str(), (SizeType) str.size());
+    }
+#endif
+};
+
+
+template<typename OutputStream, typename TargetEncoding = UTF8<>,
+         typename Allocator = CrtAllocator, unsigned writeFlags = kWriteDefaultFlags>
+class FastPrettyWriter : public PrettyWriter<OutputStream, UTF8<>, TargetEncoding,
+                                             Allocator, writeFlags> {
+    typedef PrettyWriter<OutputStream, UTF8<>, TargetEncoding, Allocator, writeFlags> Base;
+public:
+    typedef typename Base::Ch Ch;
+
+    explicit FastPrettyWriter(OutputStream& os, Allocator* allocator = 0,
+                              size_t levelDepth = Base::kDefaultLevelDepth)
+        : Base(os, allocator, levelDepth)
+        {}
+
+    bool String(const Ch* str, SizeType length, bool copy = false) {
+        (void) copy;
+        this->PrettyPrefix(kStringType);
+        return Base::EndValue(write_string<TargetEncoding::supportUnicode == 0>(
+                                  *this->os_, str, length));
+    }
+
+    bool Key(const Ch* str, SizeType length, bool copy = false) {
+        return String(str, length, copy);
+    }
+
+    /* Tell the output stream how many characters are about to be appended and
+       their maximum value, so that it can reserve room for them upfront. */
+
+    void Hint(Py_ssize_t chars, Py_UCS4 maxchar) {
+        this->os_->ReserveChars(chars, maxchar);
+    }
+
+    bool RawValue(const Ch* json, size_t length, Type type) {
+        this->PrettyPrefix(type);
+        return Base::EndValue(write_raw_value<TargetEncoding::supportUnicode == 0>(
+                                  *this->os_, json, length));
+    }
+
+#if RAPIDJSON_HAS_STDSTRING
+    bool String(const std::basic_string<Ch>& str) {
+        return String(str.c_str(), (SizeType) str.size());
+    }
+    bool Key(const std::basic_string<Ch>& str) {
+        return Key(str.c_str(), (SizeType) str.size());
+    }
+#endif
+};
+
 
 
 /////////////
@@ -2580,6 +3263,15 @@ dumps_internal(
         if (s == NULL)
             return false;
         ASSERT_VALID_SIZE(l);
+        if (!ensureAscii && PyUnicode_CheckExact(object)) {
+            /* The string is emitted as it is: reserve room for its characters,
+               choosing the representation with its maximum character, so that
+               the buffer does not have to be reallocated (and the text copied)
+               while appending them. The maximum character is exact because the
+               object is a genuine str, hence stored in its canonical form. */
+            writer->Hint(PyUnicode_GET_LENGTH(object),
+                         PyUnicode_MAX_CHAR_VALUE(object));
+        }
         writer->String(s, (SizeType) l);
     } else if (bytesMode == BM_UTF8
                && (PyBytes_Check(object) || PyByteArray_Check(object))) {
@@ -3058,37 +3750,7 @@ dumps_internal(
         if (jsonStr == NULL)
             return false;
         ASSERT_VALID_SIZE(l);
-        // RawValue transcodes to ASCII without JSON escaping, which truncates Unicode.
-        // Preserve the raw spelling except for the escaping requested by ensure_ascii.
-        if (ensureAscii && !PyUnicode_IS_ASCII(((RawJSON*) object)->value)) {
-            std::string escaped;
-            PyObject* value = ((RawJSON*) object)->value;
-            static const char hex[] = "0123456789abcdef";
-            int kind = PyUnicode_KIND(value);
-            void* data = PyUnicode_DATA(value);
-            for (Py_ssize_t i = 0; i < PyUnicode_GET_LENGTH(value); i++) {
-                Py_UCS4 ch = PyUnicode_READ(kind, data, i);
-                if (ch < 128) {
-                    escaped += (char) ch;
-                } else {
-                    Py_UCS4 units[2] = {ch, 0};
-                    int count = 1;
-                    if (ch > 0xffff) {
-                        units[0] = 0xd800 + ((ch - 0x10000) >> 10);
-                        units[1] = 0xdc00 + ((ch - 0x10000) & 0x3ff);
-                        count = 2;
-                    }
-                    for (int j = 0; j < count; j++) {
-                        escaped += "\\u";
-                        for (int shift = 12; shift >= 0; shift -= 4)
-                            escaped += hex[(units[j] >> shift) & 15];
-                    }
-                }
-            }
-            writer->RawValue(escaped.data(), escaped.size(), kStringType);
-        } else {
-            writer->RawValue(jsonStr, (SizeType) l, kStringType);
-        }
+        writer->RawValue(jsonStr, (SizeType) l, kStringType);
     } else if (defaultFn) {
         PyObject* retval = PyObject_CallFunctionObjArgs(defaultFn, object, NULL);
         if (retval == NULL)
@@ -3507,7 +4169,7 @@ static PyTypeObject Encoder_Type = {
                     bytesMode,                          \
                     iterableMode,                       \
                     mappingMode, ensureAscii)           \
-     ? PyUnicode_FromString(buf.GetString()) : NULL)
+     ? buf.Finish() : NULL)
 
 
 static PyObject*
@@ -3518,25 +4180,25 @@ do_encode(PyObject* value, PyObject* defaultFn, bool ensureAscii, unsigned write
 {
     if (writeMode == WM_COMPACT) {
         if (ensureAscii) {
-            GenericStringBuffer<ASCII<> > buf;
-            Writer<GenericStringBuffer<ASCII<> >, UTF8<>, ASCII<> > writer(buf);
+            PyUnicodeBuffer buf;
+            FastWriter<PyUnicodeBuffer, ASCII<> > writer(buf);
             return DUMPS_INTERNAL_CALL;
         } else {
-            StringBuffer buf;
-            Writer<StringBuffer> writer(buf);
+            PyUnicodeBuffer buf;
+            FastWriter<PyUnicodeBuffer> writer(buf);
             return DUMPS_INTERNAL_CALL;
         }
     } else if (ensureAscii) {
-        GenericStringBuffer<ASCII<> > buf;
-        PrettyWriter<GenericStringBuffer<ASCII<> >, UTF8<>, ASCII<> > writer(buf);
+        PyUnicodeBuffer buf;
+        FastPrettyWriter<PyUnicodeBuffer, ASCII<> > writer(buf);
         writer.SetIndent(indentChar, indentCount);
         if (writeMode & WM_SINGLE_LINE_ARRAY) {
             writer.SetFormatOptions(kFormatSingleLineArray);
         }
         return DUMPS_INTERNAL_CALL;
     } else {
-        StringBuffer buf;
-        PrettyWriter<StringBuffer> writer(buf);
+        PyUnicodeBuffer buf;
+        FastPrettyWriter<PyUnicodeBuffer> writer(buf);
         writer.SetIndent(indentChar, indentCount);
         if (writeMode & WM_SINGLE_LINE_ARRAY) {
             writer.SetFormatOptions(kFormatSingleLineArray);
@@ -3570,21 +4232,21 @@ do_stream_encode(PyObject* value, PyObject* stream, size_t chunkSize, PyObject* 
 
     if (writeMode == WM_COMPACT) {
         if (ensureAscii) {
-            Writer<PyWriteStreamWrapper, UTF8<>, ASCII<> > writer(os);
+            FastWriter<PyWriteStreamWrapper, ASCII<> > writer(os);
             return DUMP_INTERNAL_CALL;
         } else {
-            Writer<PyWriteStreamWrapper> writer(os);
+            FastWriter<PyWriteStreamWrapper> writer(os);
             return DUMP_INTERNAL_CALL;
         }
     } else if (ensureAscii) {
-        PrettyWriter<PyWriteStreamWrapper, UTF8<>, ASCII<> > writer(os);
+        FastPrettyWriter<PyWriteStreamWrapper, ASCII<> > writer(os);
         writer.SetIndent(indentChar, indentCount);
         if (writeMode & WM_SINGLE_LINE_ARRAY) {
             writer.SetFormatOptions(kFormatSingleLineArray);
         }
         return DUMP_INTERNAL_CALL;
     } else {
-        PrettyWriter<PyWriteStreamWrapper> writer(os);
+        FastPrettyWriter<PyWriteStreamWrapper> writer(os);
         writer.SetIndent(indentChar, indentCount);
         if (writeMode & WM_SINGLE_LINE_ARRAY) {
             writer.SetFormatOptions(kFormatSingleLineArray);

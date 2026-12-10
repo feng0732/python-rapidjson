@@ -9,6 +9,7 @@
 import io
 import datetime
 import gc
+import sys
 
 import pytest
 import rapidjson as rj
@@ -157,3 +158,26 @@ def test_rejected_rawjson_value():
         # Uhm, with Py 3.14, on macOS,  the diff is 4...
         # TODO: understand why this happens!
         assert stat.count_diff <= 4
+
+
+@pytest.mark.parametrize('ensure_ascii', [True, False])
+def test_dumps_peak_memory_is_close_to_result_size(ensure_ascii):
+    # The characters are written directly into the resulting string instead of
+    # being accumulated into an intermediate buffer: the peak memory footprint
+    # must therefore stay close to the size of the result (it used to be up to
+    # four times as much, because of the UTF-8 round trip).
+    values = [{'é' * 200: ['x' * 200, '\U0001F600' * 100]} for _ in range(20)]
+    expected = rj.dumps(values, ensure_ascii=ensure_ascii)
+
+    gc.collect()
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    result = rj.dumps(values, ensure_ascii=ensure_ascii)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert result == expected
+    # A bit of slack, to accommodate the allocation overhead and the temporary
+    # copy done when the buffer must move to a wider representation; way below
+    # the old factor of 2 to 4.
+    assert peak <= 1.5 * sys.getsizeof(result)

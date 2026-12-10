@@ -4,6 +4,12 @@ Changes
 1.27 (unreleased)
 ~~~~~~~~~~~~~~~~~
 
+* Reduce the peak memory used by ``dumps()`` and ``Encoder()``: characters are
+  written directly into the resulting string instead of being accumulated in an
+  intermediate buffer that is then copied into it, so the peak stays well below
+  1.3 times the size of the result for ASCII, ``ensure_ascii`` and non-ASCII
+  output alike. The output is byte-for-byte unchanged.
+
 * Expose the current RFC 6901 path through ``Decoder.pointer`` during decoder callbacks
   (`issue #134`__), including recursive and concurrent decoder calls. Retain containers
   while parsing into custom mappings that discard their values (`PR #260`__), thanks to

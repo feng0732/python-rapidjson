@@ -82,3 +82,26 @@ def test_escaped_null_roundtrip(value, dumps, loads):
 def test_null_after_document_bytes(input_type, decoder):
     with pytest.raises(rapidjson.JSONDecodeError, match='Parse error at offset 3:'):
         decoder(input_type(b'123\0garbage'))
+
+
+@pytest.mark.parametrize('mode', ['compact', 'pretty'])
+@pytest.mark.parametrize('ensure_ascii', [True, False])
+def test_strings_are_written_directly(dumps, mode, ensure_ascii, loads):
+    # Strings are transcoded and escaped while being written into the result,
+    # rather than by the Writer's own code unit by code unit loop: check that
+    # the output semantics is unchanged, in particular for multi-byte and
+    # astral characters interleaved with escapes.
+    value = {
+        'plain': 'aplain ascii string',
+        'latin': 'àèìòù',
+        'bmp': 'Ελληνικά вперемешку עברית',
+        'astral': '😀👨‍👩‍👧‍👦\U0010ffff',
+        'escapes': 'quotes "and" backslashes \\ and\ncontrol\tcharacters\r',
+    }
+    options = dict(ensure_ascii=ensure_ascii)
+    if mode == 'pretty':
+        options['write_mode'] = rapidjson.WM_PRETTY
+    encoded = dumps(value, **options)
+    if ensure_ascii:
+        assert encoded.isascii()
+    assert loads(encoded) == value
