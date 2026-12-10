@@ -22,7 +22,7 @@
 #include "rapidjson/writer.h"
 #include "rapidjson/prettywriter.h"
 #include "rapidjson/error/en.h"
-
+#include "rapidjson/internal/ryu_python.h"
 
 using namespace rapidjson;
 
@@ -2408,6 +2408,30 @@ all_keys_are_string(PyObject* dict) {
 }
 
 
+// Emit a PyLong using the base type's tp_repr() spelling. This is the exact
+// historical behavior for integers outside the fast 64-bit range, and it also
+// preserves CPython's configurable integer-to-string digit limit.
+template<typename WriterT>
+static inline bool
+emit_pylong_repr(WriterT* writer, PyObject* object)
+{
+    PyObject* intStrObj = PyLong_Type.tp_repr(object);
+    if (intStrObj == NULL)
+        return false;
+
+    Py_ssize_t size;
+    const char* intStr = PyUnicode_AsUTF8AndSize(intStrObj, &size);
+    if (intStr == NULL) {
+        Py_DECREF(intStrObj);
+        return false;
+    }
+
+    writer->RawValue(intStr, static_cast<SizeType>(size), kNumberType);
+    Py_DECREF(intStrObj);
+    return true;
+}
+
+
 template<typename WriterT>
 static bool
 dumps_internal(
@@ -2519,21 +2543,41 @@ dumps_internal(
         } else {
             // Mimic stdlib json: subclasses of int may override __repr__, but we still
             // want to encode them as integers in JSON; one example within the standard
-            // library is IntEnum
-
-            PyObject* intStrObj = PyLong_Type.tp_repr(object);
-            if (intStrObj == NULL)
+            // library is IntEnum. We therefore format the underlying PyLong value
+            // directly, using the same canonical decimal spelling as
+            // PyLong_Type.tp_repr(), avoiding the temporary Python string for the
+            // overwhelmingly common 64-bit cases. Values outside that range keep the
+            // exact tp_repr() path (including the int string digit-limit error).
+            int overflow = 0;
+            long long i = PyLong_AsLongLongAndOverflow(object, &overflow);
+            if (i == -1 && PyErr_Occurred())
                 return false;
 
-            Py_ssize_t size;
-            const char* intStr = PyUnicode_AsUTF8AndSize(intStrObj, &size);
-            if (intStr == NULL) {
-                Py_DECREF(intStrObj);
-                return false;
+            if (overflow == 0) {
+                writer->Int64(i);
+            } else if (overflow > 0) {
+                // Positive value beyond signed 64-bit: use the cheap, non-raising
+                // bit count to decide whether it fits unsigned 64-bit, so genuinely
+                // huge integers go straight to the exact repr() fallback without
+                // raising and clearing an OverflowError per value.
+                size_t numBits = _PyLong_NumBits(object);
+                if (numBits <= 64) {
+                    unsigned long long ui = PyLong_AsUnsignedLongLong(object);
+                    if (!PyErr_Occurred()) {
+                        writer->Uint64(static_cast<uint64_t>(ui));
+                    } else {
+                        PyErr_Clear();
+                        if (!emit_pylong_repr(writer, object))
+                            return false;
+                    }
+                } else {
+                    if (!emit_pylong_repr(writer, object))
+                        return false;
+                }
+            } else {
+                if (!emit_pylong_repr(writer, object))
+                    return false;
             }
-
-            writer->RawValue(intStr, size, kNumberType);
-            Py_DECREF(intStrObj);
         }
     } else if (PyFloat_Check(object)) {
         double d = PyFloat_AS_DOUBLE(object);
@@ -2557,22 +2601,15 @@ dumps_internal(
             }
         } else {
             // The RJ dtoa() produces "strange" results for particular values, see #101:
-            // use Python's repr() to emit a raw value instead of writer->Double(d)
-
-            PyObject* dr = PyFloat_Type.tp_repr(object);
-
-            if (dr == NULL)
-                return false;
-
-            Py_ssize_t l;
-            const char* rs = PyUnicode_AsUTF8AndSize(dr, &l);
-            if (rs == NULL) {
-                Py_DECREF(dr);
-                return false;
-            }
-
-            writer->RawValue(rs, l, kNumberType);
-            Py_DECREF(dr);
+            // do not use writer->Double(d). Instead format the double straight into a
+            // stack buffer with a Ryu shortest-round-trip converter and assemble the
+            // exact spelling of Python's repr() (see format_python_float()), so the
+            // emitted bytes are unchanged while the temporary PyUnicode is avoided.
+            char numberBuffer[64];
+            int numberLength = python_rapidjson::ryu::format_python_float(
+                d, numberBuffer);
+            writer->RawValue(numberBuffer, static_cast<SizeType>(numberLength),
+                             kNumberType);
         }
     } else if (PyUnicode_Check(object)) {
         Py_ssize_t l;

@@ -1,0 +1,15 @@
+== random*1e12
+  py repr()                232.65 ms    1.29 Mvals/s  (sink=5149940)
+  probe.repr_path          233.97 ms    1.28 Mvals/s  (sink=5149940)
+  probe.direct_path        223.56 ms    1.34 Mvals/s  (sink=5149940)
+  probe.direct_buf         225.82 ms    1.33 Mvals/s  (sink=5149940)
+== uniform+-1e300
+  py repr()                691.48 ms    0.43 Mvals/s  (sink=6801049)
+  probe.repr_path          684.93 ms    0.44 Mvals/s  (sink=6801049)
+  probe.direct_path        643.89 ms    0.47 Mvals/s  (sink=6801049)
+  probe.direct_buf         637.63 ms    0.47 Mvals/s  (sink=6801049)
+== small-decimals
+  py repr()                146.67 ms    2.05 Mvals/s  (sink=2486831)
+  probe.repr_path          155.69 ms    1.93 Mvals/s  (sink=2486831)
+  probe.direct_path        146.60 ms    2.05 Mvals/s  (sink=2486831)
+  probe.direct_buf         146.99 ms    2.04 Mvals/s  (sink=2486831)

@@ -4,6 +4,17 @@ Changes
 1.27 (unreleased)
 ~~~~~~~~~~~~~~~~~
 
+* Speed up serialization of numbers: integers fitting 64 bits and all finite
+  floats are now formatted directly in C++ into the output buffer instead of
+  first building a temporary Python string via ``PyLong_Type.tp_repr()`` /
+  ``PyFloat_Type.tp_repr()``. Floats use a vendored Ryu shortest-round-trip
+  converter with a notation layer that reproduces CPython's ``repr()``
+  byte-for-byte (verified against millions of values, including extremes and
+  subnormals); integers outside the 64-bit range keep the exact ``repr()``
+  fallback, preserving the integer digit limit and all subclass/custom-type
+  contracts. On the benchmark machine this yields roughly 3.4-14x faster
+  float serialization and 2.1-2.9x faster 64-bit integer serialization.
+
 * Expose the current RFC 6901 path through ``Decoder.pointer`` during decoder callbacks
   (`issue #134`__), including recursive and concurrent decoder calls. Retain containers
   while parsing into custom mappings that discard their values (`PR #260`__), thanks to

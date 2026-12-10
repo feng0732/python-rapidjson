@@ -1,0 +1,466 @@
+// -*- coding: utf-8 -*-
+// :Project:   python-rapidjson -- Fast Python-repr-compatible double formatting
+// :License:   MIT License (this wrapper); the Ryu core below is dual
+//             Apache-2.0 / Boost Software License 1.0, Copyright 2018 Ulf Adams
+//
+// This header implements the shortest-round-trip double conversion from the
+// Ryu project (https://github.com/ulfjack/ryu), using the table data and the
+// d2d() core as shipped by Boost.JSON 1.83 under
+// boost/json/detail/ryu/ (itself a derivative of Ryu). The digit choices are
+// byte-identical to CPython's David Gay dtoa-based repr(float), and
+// format_python_float() additionally reproduces the exact notation of
+// PyFloat_Type.tp_repr() (PyOS_double_to_string with format 'r', precision 0
+// and Py_DTSF_ADD_DOT_0). It avoids allocating the temporary PyUnicode object
+// that the old tp_repr() + PyUnicode_AsUTF8AndSize() path created per value.
+//
+// The table arrays below are extracted verbatim from the Boost.JSON header by
+// scratch_bench/vendor_ryu.py; do not hand-edit the generated table block.
+
+#ifndef PY_RAPIDJSON_RYU_PYTHON_H
+#define PY_RAPIDJSON_RYU_PYTHON_H
+
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
+
+namespace python_rapidjson {
+namespace ryu {
+namespace detail {
+
+constexpr int DOUBLE_MANTISSA_BITS = 52;
+constexpr int DOUBLE_EXPONENT_BITS = 11;
+constexpr int DOUBLE_BIAS = 1023;
+
+// Returns e == 0 ? 1 : ceil(log_2(5^e)).
+inline int32_t pow5bits(const int32_t e) {
+    assert(e >= 0);
+    assert(e <= 3528);
+    return static_cast<int32_t>((static_cast<uint32_t>(e) * 1217359u >> 19) + 1);
+}
+
+// Returns floor(log_10(2^e)).
+inline uint32_t log10Pow2(const int32_t e) {
+    assert(e >= 0);
+    assert(e <= 1650);
+    return (static_cast<uint32_t>(e) * 78913u) >> 18;
+}
+
+// Returns floor(log_10(5^e)).
+inline uint32_t log10Pow5(const int32_t e) {
+    assert(e >= 0);
+    assert(e <= 2620);
+    return (static_cast<uint32_t>(e) * 732923u) >> 20;
+}
+
+inline uint64_t div5(const uint64_t x) { return x / 5; }
+inline uint64_t div10(const uint64_t x) { return x / 10; }
+inline uint64_t div100(const uint64_t x) { return x / 100; }
+inline uint64_t div1e8(const uint64_t x) { return x / 100000000ULL; }
+
+inline uint32_t pow5Factor(uint64_t value) {
+    uint32_t count = 0;
+    for (;;) {
+        assert(value != 0);
+        const uint64_t q = div5(value);
+        const uint32_t r = static_cast<uint32_t>(value) - 5 * static_cast<uint32_t>(q);
+        if (r != 0)
+            break;
+        value = q;
+        ++count;
+    }
+    return count;
+}
+
+// Returns true if value is divisible by 5^p.
+inline bool multipleOfPowerOf5(const uint64_t value, const uint32_t p) {
+    return pow5Factor(value) >= p;
+}
+
+// Returns true if value is divisible by 2^p.
+inline bool multipleOfPowerOf2(const uint64_t value, const uint32_t p) {
+    assert(value != 0);
+    return (value & ((1ULL << p) - 1)) == 0;
+}
+
+// Slightly faster than a loop; precondition: v is not an 18/19/20-digit number.
+inline uint32_t decimalLength17(const uint64_t v) {
+    assert(v < 100000000000000000ULL);
+    if (v >= 10000000000000000ULL) return 17;
+    if (v >= 1000000000000000ULL) return 16;
+    if (v >= 100000000000000ULL) return 15;
+    if (v >= 10000000000000ULL) return 14;
+    if (v >= 1000000000000ULL) return 13;
+    if (v >= 100000000000ULL) return 12;
+    if (v >= 10000000000ULL) return 11;
+    if (v >= 1000000000ULL) return 10;
+    if (v >= 100000000ULL) return 9;
+    if (v >= 10000000ULL) return 8;
+    if (v >= 1000000ULL) return 7;
+    if (v >= 100000ULL) return 6;
+    if (v >= 10000ULL) return 5;
+    if (v >= 1000ULL) return 4;
+    if (v >= 100ULL) return 3;
+    if (v >= 10ULL) return 2;
+    return 1;
+}
+
+// @@RYU_TABLES@@
+
+#if defined(__SIZEOF_INT128__)
+using ryu_uint128 = __uint128_t;
+
+// Best case: use the 128-bit type; the compiler maps the 64-bit inputs to the
+// matching multiplication instructions.
+inline uint64_t mulShift(const uint64_t m, const uint64_t* const mul,
+                         const int32_t j) noexcept {
+    const ryu_uint128 b0 = static_cast<ryu_uint128>(m) * mul[0];
+    const ryu_uint128 b2 = static_cast<ryu_uint128>(m) * mul[1];
+    return static_cast<uint64_t>(((b0 >> 64) + b2) >> (j - 64));
+}
+
+inline uint64_t mulShiftAll(const uint64_t m, const uint64_t* const mul,
+                           const int32_t j, uint64_t* const vp,
+                           uint64_t* const vm, const uint32_t mmShift) noexcept {
+    *vp = mulShift(4 * m + 2, mul, j);
+    *vm = mulShift(4 * m - 1 - mmShift, mul, j);
+    return mulShift(4 * m, mul, j);
+}
+#else
+// Portable fallback (no native 128-bit): split the 64x64 multiply manually.
+inline uint64_t umul128(const uint64_t a, const uint64_t b,
+                        uint64_t* const productHi) {
+    const uint32_t aLo = static_cast<uint32_t>(a);
+    const uint32_t aHi = static_cast<uint32_t>(a >> 32);
+    const uint32_t bLo = static_cast<uint32_t>(b);
+    const uint32_t bHi = static_cast<uint32_t>(b >> 32);
+    const uint64_t b00 = static_cast<uint64_t>(aLo) * bLo;
+    const uint64_t b01 = static_cast<uint64_t>(aLo) * bHi;
+    const uint64_t b10 = static_cast<uint64_t>(aHi) * bLo;
+    const uint64_t b11 = static_cast<uint64_t>(aHi) * bHi;
+    const uint32_t b00Lo = static_cast<uint32_t>(b00);
+    const uint32_t b00Hi = static_cast<uint32_t>(b00 >> 32);
+    const uint64_t mid1 = b10 + b00Hi;
+    const uint32_t mid1Lo = static_cast<uint32_t>(mid1);
+    const uint32_t mid1Hi = static_cast<uint32_t>(mid1 >> 32);
+    const uint64_t mid2 = b01 + mid1Lo;
+    const uint32_t mid2Lo = static_cast<uint32_t>(mid2);
+    const uint32_t mid2Hi = static_cast<uint32_t>(mid2 >> 32);
+    const uint64_t pHi = b11 + mid1Hi + mid2Hi;
+    const uint64_t pLo = (static_cast<uint64_t>(mid2Lo) << 32) | b00Lo;
+    *productHi = pHi;
+    return pLo;
+}
+
+inline uint64_t shiftright128(const uint64_t lo, const uint64_t hi,
+                              const uint32_t dist) {
+    assert(dist < 64);
+    return (hi << (64 - dist)) | (lo >> dist);
+}
+
+inline uint64_t mulShiftAll(uint64_t m, const uint64_t* const mul,
+                            const int32_t j, uint64_t* const vp,
+                            uint64_t* const vm, const uint32_t mmShift) {
+    m <<= 1;
+    uint64_t tmp;
+    const uint64_t lo = umul128(m, mul[0], &tmp);
+    uint64_t hi;
+    const uint64_t mid = tmp + umul128(m, mul[1], &hi);
+    hi += mid < tmp;
+    const uint64_t lo2 = lo + mul[0];
+    const uint64_t mid2 = mid + mul[1] + (lo2 < lo);
+    const uint64_t hi2 = hi + (mid2 < mid);
+    *vp = shiftright128(mid2, hi2, static_cast<uint32_t>(j - 64 - 1));
+    if (mmShift == 1) {
+        const uint64_t lo3 = lo - mul[0];
+        const uint64_t mid3 = mid - mul[1] - (lo3 > lo);
+        const uint64_t hi3 = hi - (mid3 > mid);
+        *vm = shiftright128(mid3, hi3, static_cast<uint32_t>(j - 64 - 1));
+    } else {
+        const uint64_t lo3 = lo + lo;
+        const uint64_t mid3 = mid + mid + (lo3 < lo);
+        const uint64_t hi3 = hi + hi + (mid3 < mid);
+        const uint64_t lo4 = lo3 - mul[0];
+        const uint64_t mid4 = mid3 - mul[1] - (lo4 > lo3);
+        const uint64_t hi4 = hi3 - (mid4 > mid3);
+        *vm = shiftright128(mid4, hi4, static_cast<uint32_t>(j - 64));
+    }
+    return shiftright128(mid, hi, static_cast<uint32_t>(j - 64 - 1));
+}
+#endif
+
+// A floating decimal representing mantissa * 10^exponent.
+struct floating_decimal_64 {
+    uint64_t mantissa;
+    int32_t exponent; // range -324..308 for doubles
+};
+
+// Ryu's shortest representation core, operating on the decoded IEEE bits.
+inline floating_decimal_64 d2d(const uint64_t ieeeMantissa,
+                              const uint32_t ieeeExponent) {
+    int32_t e2;
+    uint64_t m2;
+    if (ieeeExponent == 0) {
+        // Subtract 2 so the bounds computation has 2 additional bits.
+        e2 = 1 - DOUBLE_BIAS - DOUBLE_MANTISSA_BITS - 2;
+        m2 = ieeeMantissa;
+    } else {
+        e2 = static_cast<int32_t>(ieeeExponent) - DOUBLE_BIAS
+             - DOUBLE_MANTISSA_BITS - 2;
+        m2 = (1ULL << DOUBLE_MANTISSA_BITS) | ieeeMantissa;
+    }
+    const bool even = (m2 & 1) == 0;
+    const bool acceptBounds = even;
+
+    // Step 2: interval of valid decimal representations.
+    const uint64_t mv = 4 * m2;
+    const uint32_t mmShift = (ieeeMantissa != 0 || ieeeExponent <= 1) ? 1u : 0u;
+
+    // Step 3: convert to a decimal power base using wide arithmetic.
+    uint64_t vr, vp, vm;
+    int32_t e10;
+    bool vmIsTrailingZeros = false;
+    bool vrIsTrailingZeros = false;
+    if (e2 >= 0) {
+        const uint32_t q = log10Pow2(e2) - (e2 > 3 ? 1u : 0u);
+        e10 = static_cast<int32_t>(q);
+        const int32_t k = 122 + pow5bits(static_cast<int32_t>(q)) - 1;
+        const int32_t i = -e2 + static_cast<int32_t>(q) + k;
+        vr = mulShiftAll(m2, kRyuPow5InvSplit[q], i, &vp, &vm, mmShift);
+        if (q <= 21) {
+            const uint32_t mvMod5 =
+                static_cast<uint32_t>(mv) - 5 * static_cast<uint32_t>(div5(mv));
+            if (mvMod5 == 0) {
+                vrIsTrailingZeros = multipleOfPowerOf5(mv, q);
+            } else if (acceptBounds) {
+                vmIsTrailingZeros = multipleOfPowerOf5(mv - 1 - mmShift, q);
+            } else {
+                vp -= multipleOfPowerOf5(mv + 2, q) ? 1u : 0u;
+            }
+        }
+    } else {
+        const uint32_t q = log10Pow5(-e2) - (-e2 > 1 ? 1u : 0u);
+        e10 = static_cast<int32_t>(q) + e2;
+        const int32_t i = -e2 - static_cast<int32_t>(q);
+        const int32_t k = pow5bits(i) - 121;
+        const int32_t j = static_cast<int32_t>(q) - k;
+        vr = mulShiftAll(m2, kRyuPow5Split[i], j, &vp, &vm, mmShift);
+        if (q <= 1) {
+            vrIsTrailingZeros = true;
+            if (acceptBounds) {
+                vmIsTrailingZeros = mmShift == 1;
+            } else {
+                --vp;
+            }
+        } else if (q < 63) {
+            vrIsTrailingZeros = multipleOfPowerOf2(mv, q);
+        }
+    }
+
+    // Step 4: shortest decimal in the valid interval.
+    int32_t removed = 0;
+    uint8_t lastRemovedDigit = 0;
+    uint64_t output;
+    if (vmIsTrailingZeros || vrIsTrailingZeros) {
+        for (;;) {
+            const uint64_t vpDiv10 = div10(vp);
+            const uint64_t vmDiv10 = div10(vm);
+            if (vpDiv10 <= vmDiv10)
+                break;
+            const uint32_t vmMod10 =
+                static_cast<uint32_t>(vm) - 10 * static_cast<uint32_t>(vmDiv10);
+            const uint64_t vrDiv10 = div10(vr);
+            const uint32_t vrMod10 =
+                static_cast<uint32_t>(vr) - 10 * static_cast<uint32_t>(vrDiv10);
+            vmIsTrailingZeros &= vmMod10 == 0;
+            vrIsTrailingZeros &= lastRemovedDigit == 0;
+            lastRemovedDigit = static_cast<uint8_t>(vrMod10);
+            vr = vrDiv10;
+            vp = vpDiv10;
+            vm = vmDiv10;
+            ++removed;
+        }
+        if (vmIsTrailingZeros) {
+            for (;;) {
+                const uint64_t vmDiv10 = div10(vm);
+                const uint32_t vmMod10 =
+                    static_cast<uint32_t>(vm) - 10 * static_cast<uint32_t>(vmDiv10);
+                if (vmMod10 != 0)
+                    break;
+                const uint64_t vpDiv10 = div10(vp);
+                const uint64_t vrDiv10 = div10(vr);
+                const uint32_t vrMod10 =
+                    static_cast<uint32_t>(vr) - 10 * static_cast<uint32_t>(vrDiv10);
+                vrIsTrailingZeros &= lastRemovedDigit == 0;
+                lastRemovedDigit = static_cast<uint8_t>(vrMod10);
+                vr = vrDiv10;
+                vp = vpDiv10;
+                vm = vmDiv10;
+                ++removed;
+            }
+        }
+        if (vrIsTrailingZeros && lastRemovedDigit == 5 && vr % 2 == 0) {
+            // Round even if the exact number is .....50..0.
+            lastRemovedDigit = 4;
+        }
+        output = vr + ((vr == vm && (!acceptBounds || !vmIsTrailingZeros))
+                       || lastRemovedDigit >= 5 ? 1u : 0u);
+    } else {
+        bool roundUp = false;
+        const uint64_t vpDiv100 = div100(vp);
+        const uint64_t vmDiv100 = div100(vm);
+        if (vpDiv100 > vmDiv100) {
+            const uint64_t vrDiv100 = div100(vr);
+            const uint32_t vrMod100 =
+                static_cast<uint32_t>(vr) - 100 * static_cast<uint32_t>(vrDiv100);
+            roundUp = vrMod100 >= 50;
+            vr = vrDiv100;
+            vp = vpDiv100;
+            vm = vmDiv100;
+            removed += 2;
+        }
+        for (;;) {
+            const uint64_t vpDiv10 = div10(vp);
+            const uint64_t vmDiv10 = div10(vm);
+            if (vpDiv10 <= vmDiv10)
+                break;
+            const uint64_t vrDiv10 = div10(vr);
+            const uint32_t vrMod10 =
+                static_cast<uint32_t>(vr) - 10 * static_cast<uint32_t>(vrDiv10);
+            roundUp = vrMod10 >= 5;
+            vr = vrDiv10;
+            vp = vpDiv10;
+            vm = vmDiv10;
+            ++removed;
+        }
+        output = vr + ((vr == vm || roundUp) ? 1u : 0u);
+    }
+
+    floating_decimal_64 fd;
+    fd.exponent = e10 + removed;
+    fd.mantissa = output;
+    return fd;
+}
+
+} // namespace detail
+
+// Format a finite double with the exact spelling of CPython's
+// PyFloat_Type.tp_repr(), writing at most 24 bytes plus NUL-free length into
+// `out` (caller provides at least 40 bytes). Returns the number of bytes.
+inline int
+format_python_float(double d, char* out)
+{
+    using namespace detail;
+
+    uint64_t bits = 0;
+    std::memcpy(&bits, &d, sizeof(d));
+
+    const bool negative = (bits >> 63) != 0;
+
+    // +/-0.0: repr() preserves the sign and always emits the ".0" suffix.
+    if ((bits & 0x7FFFFFFFFFFFFFFFULL) == 0) {
+        char* p = out;
+        if (negative)
+            *p++ = '-';
+        *p++ = '0';
+        *p++ = '.';
+        *p++ = '0';
+        return static_cast<int>(p - out);
+    }
+
+    const uint64_t mantissaBits = bits & ((1ULL << DOUBLE_MANTISSA_BITS) - 1);
+    const uint32_t exponentBits =
+        static_cast<uint32_t>((bits >> DOUBLE_MANTISSA_BITS)
+                              & ((1u << DOUBLE_EXPONENT_BITS) - 1));
+
+    const floating_decimal_64 fd = d2d(mantissaBits, exponentBits);
+
+    // Expand the shortest significand integer into its decimal digits.
+    char digits[24];
+    char reversed[24];
+    int ndigits = 0;
+    int nreversed = 0;
+    uint64_t m = fd.mantissa;
+    do {
+        reversed[nreversed++] = static_cast<char>('0' + m % 10);
+        m /= 10;
+    } while (m != 0);
+    while (nreversed > 0)
+        digits[ndigits++] = reversed[--nreversed];
+
+    // Decimal exponent of the most significant digit.
+    int exponent = fd.exponent + ndigits - 1;
+
+    char* p = out;
+    if (negative)
+        *p++ = '-';
+
+    if (exponent >= -4 && exponent < 16) {
+        // Fixed-point notation (same threshold as CPython's repr).
+        const int intDigits = exponent + 1; // digits before the decimal point
+
+        if (intDigits >= ndigits) {
+            std::memcpy(p, digits, static_cast<size_t>(ndigits));
+            p += ndigits;
+            for (int i = ndigits; i < intDigits; i++)
+                *p++ = '0';
+            *p++ = '.';
+            *p++ = '0';
+        } else if (intDigits <= 0) {
+            // 0.00...0<digits>, e.g. 1e-4 -> "0.0001".
+            *p++ = '0';
+            *p++ = '.';
+            for (int i = 0; i < -intDigits; i++)
+                *p++ = '0';
+            std::memcpy(p, digits, static_cast<size_t>(ndigits));
+            p += ndigits;
+        } else {
+            // Decimal point falls inside the digit string.
+            std::memcpy(p, digits, static_cast<size_t>(intDigits));
+            p += intDigits;
+            *p++ = '.';
+            const int fracDigits = ndigits - intDigits;
+            std::memcpy(p, digits + intDigits, static_cast<size_t>(fracDigits));
+            p += fracDigits;
+        }
+    } else {
+        // Scientific notation: d.ddd e<sign><at least two exponent digits>.
+        *p++ = digits[0];
+        if (ndigits > 1) {
+            *p++ = '.';
+            std::memcpy(p, digits + 1, static_cast<size_t>(ndigits - 1));
+            p += ndigits - 1;
+        }
+        *p++ = 'e';
+        if (exponent < 0) {
+            *p++ = '-';
+            exponent = -exponent;
+        } else {
+            *p++ = '+';
+        }
+        if (exponent >= 100) {
+            *p++ = static_cast<char>('0' + exponent / 100);
+            exponent %= 100;
+            *p++ = static_cast<char>('0' + exponent / 10);
+            *p++ = static_cast<char>('0' + exponent % 10);
+        } else {
+            *p++ = static_cast<char>('0' + exponent / 10);
+            *p++ = static_cast<char>('0' + exponent % 10);
+        }
+    }
+
+    return static_cast<int>(p - out);
+}
+
+} // namespace ryu
+} // namespace python_rapidjson
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+#endif // PY_RAPIDJSON_RYU_PYTHON_H

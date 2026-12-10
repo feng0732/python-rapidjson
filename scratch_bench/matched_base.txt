@@ -1,0 +1,64 @@
+python=3.12.3  rapidjson=1.26
+orjson=3.13.0
+N=200000 per dataset
+
+== floats_random  (output 3.63 MB)
+   rj-default     min=  128.92ms  med=  130.74ms     1.55M val/s     28.2 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=  128.82ms  med=  131.16ms     1.55M val/s     28.2 MB/s  speedup_vs_rj= 1.00x  []
+   stdlib-json    min=  123.32ms  med=  124.50ms     1.62M val/s     31.1 MB/s  speedup_vs_rj= 1.05x
+   orjson         min=    5.92ms  med=    5.99ms    33.78M val/s    613.7 MB/s  speedup_vs_rj=21.77x
+
+== floats_full  (output 4.73 MB)
+   rj-default     min=  417.77ms  med=  421.03ms     0.48M val/s     11.3 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=  419.09ms  med=  420.75ms     0.48M val/s     11.3 MB/s  speedup_vs_rj= 1.00x  []
+   stdlib-json    min=  409.03ms  med=  412.54ms     0.49M val/s     12.1 MB/s  speedup_vs_rj= 1.02x
+   orjson         min=    6.12ms  med=    6.56ms    32.69M val/s    773.9 MB/s  speedup_vs_rj=68.29x
+
+== floats_simple  (output 1.86 MB)
+   rj-default     min=   75.80ms  med=   77.12ms     2.64M val/s     24.5 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=   75.26ms  med=   76.84ms     2.66M val/s     24.7 MB/s  speedup_vs_rj= 1.01x  []
+   stdlib-json    min=   73.42ms  med=   75.32ms     2.72M val/s     28.0 MB/s  speedup_vs_rj= 1.03x
+   orjson         min=    5.81ms  med=    5.87ms    34.40M val/s    319.6 MB/s  speedup_vs_rj=13.04x
+
+== floats_pi_like  (output 3.68 MB)
+   rj-default     min=  126.83ms  med=  128.50ms     1.58M val/s     29.0 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=  125.74ms  med=  127.39ms     1.59M val/s     29.3 MB/s  speedup_vs_rj= 1.01x  []
+   stdlib-json    min=  118.69ms  med=  120.94ms     1.69M val/s     32.7 MB/s  speedup_vs_rj= 1.07x
+   orjson         min=    6.05ms  med=    6.10ms    33.06M val/s    608.4 MB/s  speedup_vs_rj=20.97x
+
+== floats_extremes  (output 2.78 MB)
+   rj-default     min=  234.53ms  med=  236.72ms     0.85M val/s     11.9 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=  232.78ms  med=  234.32ms     0.86M val/s     12.0 MB/s  speedup_vs_rj= 1.01x  []
+   stdlib-json    min=  227.35ms  med=  229.68ms     0.88M val/s     13.1 MB/s  speedup_vs_rj= 1.03x
+   orjson         min=    5.80ms  med=    5.85ms    34.46M val/s    479.7 MB/s  speedup_vs_rj=40.40x
+
+== ints_small  (output 1.48 MB)
+   rj-default     min=   19.28ms  med=   19.49ms    10.37M val/s     76.6 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=    6.72ms  med=    6.82ms    29.76M val/s    219.9 MB/s  speedup_vs_rj= 2.87x  []
+   stdlib-json    min=   18.10ms  med=   18.23ms    11.05M val/s     92.7 MB/s  speedup_vs_rj= 1.07x
+   orjson         min=    2.49ms  med=    2.54ms    80.41M val/s    594.2 MB/s  speedup_vs_rj= 7.75x
+
+== ints_64  (output 4.08 MB)
+   rj-default     min=   35.19ms  med=   36.13ms     5.68M val/s    115.8 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=   14.17ms  med=   14.34ms    14.11M val/s    287.6 MB/s  speedup_vs_rj= 2.48x  []
+   stdlib-json    min=   25.05ms  med=   25.42ms     7.99M val/s    170.7 MB/s  speedup_vs_rj= 1.41x
+   orjson         min=    9.19ms  med=    9.50ms    21.75M val/s    443.3 MB/s  speedup_vs_rj= 3.83x
+
+== ints_u64  (output 4.08 MB)
+   rj-default     min=   34.64ms  med=   35.02ms     5.77M val/s    117.8 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=   15.77ms  med=   16.05ms    12.69M val/s    258.8 MB/s  speedup_vs_rj= 2.20x  []
+   stdlib-json    min=   25.07ms  med=   25.82ms     7.98M val/s    170.7 MB/s  speedup_vs_rj= 1.38x
+   orjson         min=    8.58ms  med=    8.67ms    23.31M val/s    475.6 MB/s  speedup_vs_rj= 4.04x
+
+== ints_huge  (output 19.20 MB)
+   rj-default     min=  145.23ms  med=  146.11ms     1.38M val/s    132.2 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=     nanms  med=     nanms      nanM val/s      nan MB/s  speedup_vs_rj=  nanx  [ERR OverflowError: int too big to convert]
+   stdlib-json    min=   90.01ms  med=   90.61ms     2.22M val/s    215.6 MB/s  speedup_vs_rj= 1.61x
+   orjson         min=     nanms  med=     nanms      nanM val/s      nan MB/s  speedup_vs_rj=  nanx  [ERR TypeError: Integer exceeds 64-bit range]
+
+== ints_mixed  (output 17.21 MB)
+   rj-default     min=  156.72ms  med=  157.47ms     1.28M val/s    109.8 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=     nanms  med=     nanms      nanM val/s      nan MB/s  speedup_vs_rj=  nanx  [ERR OverflowError: int too big to convert]
+   stdlib-json    min=  108.74ms  med=  109.88ms     1.84M val/s    160.1 MB/s  speedup_vs_rj= 1.44x
+   orjson         min=     nanms  med=     nanms      nanM val/s      nan MB/s  speedup_vs_rj=  nanx  [ERR TypeError: Integer exceeds 64-bit range]
+

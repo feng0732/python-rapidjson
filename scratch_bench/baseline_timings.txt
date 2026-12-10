@@ -1,0 +1,55 @@
+python=3.12.3  rapidjson=1.26
+N=200000 per dataset
+
+== floats_random  (output 3.63 MB)
+   rj-default     min=  157.76ms  med=  164.21ms     1.27M val/s     23.0 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=  162.84ms  med=  163.82ms     1.23M val/s     22.3 MB/s  speedup_vs_rj= 0.97x
+   stdlib-json    min=  135.23ms  med=  157.07ms     1.48M val/s     28.3 MB/s  speedup_vs_rj= 1.17x
+
+== floats_full  (output 4.73 MB)
+   rj-default     min=  411.63ms  med=  416.83ms     0.49M val/s     11.5 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=  414.71ms  med=  431.22ms     0.48M val/s     11.4 MB/s  speedup_vs_rj= 0.99x
+   stdlib-json    min=  425.59ms  med=  429.66ms     0.47M val/s     11.6 MB/s  speedup_vs_rj= 0.97x
+
+== floats_simple  (output 1.86 MB)
+   rj-default     min=   80.77ms  med=   83.54ms     2.48M val/s     23.0 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=   83.78ms  med=   84.40ms     2.39M val/s     22.2 MB/s  speedup_vs_rj= 0.96x
+   stdlib-json    min=   85.18ms  med=   86.90ms     2.35M val/s     24.2 MB/s  speedup_vs_rj= 0.95x
+
+== floats_pi_like  (output 3.68 MB)
+   rj-default     min=  137.22ms  med=  142.14ms     1.46M val/s     26.8 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=  131.49ms  med=  133.48ms     1.52M val/s     28.0 MB/s  speedup_vs_rj= 1.04x
+   stdlib-json    min=  128.26ms  med=  129.76ms     1.56M val/s     30.3 MB/s  speedup_vs_rj= 1.07x
+
+== floats_extremes  (output 2.78 MB)
+   rj-default     min=  239.15ms  med=  244.25ms     0.84M val/s     11.6 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=  238.97ms  med=  242.02ms     0.84M val/s     11.7 MB/s  speedup_vs_rj= 1.00x
+   stdlib-json    min=  235.67ms  med=  239.13ms     0.85M val/s     12.7 MB/s  speedup_vs_rj= 1.01x
+
+== ints_small  (output 1.48 MB)
+   rj-default     min=   21.27ms  med=   22.23ms     9.40M val/s     69.5 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=    6.68ms  med=    7.00ms    29.96M val/s    221.3 MB/s  speedup_vs_rj= 3.19x
+   stdlib-json    min=   17.50ms  med=   17.74ms    11.43M val/s     95.9 MB/s  speedup_vs_rj= 1.22x
+
+== ints_64  (output 4.08 MB)
+   rj-default     min=   35.43ms  med=   37.07ms     5.65M val/s    115.1 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=   14.17ms  med=   14.36ms    14.11M val/s    287.6 MB/s  speedup_vs_rj= 2.50x
+   stdlib-json    min=   24.59ms  med=   24.67ms     8.13M val/s    173.9 MB/s  speedup_vs_rj= 1.44x
+
+== ints_u64  (output 4.08 MB)
+   rj-default     min=   34.73ms  med=   35.19ms     5.76M val/s    117.5 MB/s  speedup_vs_rj= 1.00x
+   rj-NM_NATIVE   min=   15.71ms  med=   16.05ms    12.73M val/s    259.8 MB/s  speedup_vs_rj= 2.21x
+   stdlib-json    min=   24.61ms  med=   25.42ms     8.13M val/s    173.9 MB/s  speedup_vs_rj= 1.41x
+
+Traceback (most recent call last):
+  File "/srv/fb2/feng0732/0577-python-rapidjson-1-5bf7df5d/scratch_bench/bench_numbers.py", line 117, in <module>
+    main()
+  File "/srv/fb2/feng0732/0577-python-rapidjson-1-5bf7df5d/scratch_bench/bench_numbers.py", line 89, in main
+    mn2, med2, out2 = time_fn(native_dumps, data)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/srv/fb2/feng0732/0577-python-rapidjson-1-5bf7df5d/scratch_bench/bench_numbers.py", line 56, in time_fn
+    fn(data)
+  File "/srv/fb2/feng0732/0577-python-rapidjson-1-5bf7df5d/scratch_bench/bench_numbers.py", line 88, in <lambda>
+    native_dumps = lambda d: rj.dumps(d, number_mode=rj.NM_NATIVE)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+OverflowError: int too big to convert
